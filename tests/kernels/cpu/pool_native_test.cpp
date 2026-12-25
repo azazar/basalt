@@ -229,8 +229,26 @@ int main(int argc, char** argv) {
                 }
                 serial_expert(fm, j.blob, 2, o);
             }
-            pool.run_split_multi_native(fm.f, jobs.data(), n);
+            // and `after` sees each job's rows once, with the input its down product read
+            int seen = 0, same = 0;
+            const bool keeps = !cpu::exl3_supported(fm.f.gu_type) && !cpu::stq_pair_supported(fm.f.gu_type);
+            const cpu::ExpertPool::AfterDown after = [&](const cpu::ExpertJobMulti& j, int t, const float* h) {
+                ++seen;
+                if (!keeps || fm.f.sparse_down || cpu::q2_native_kernels(fm.f.d_type)) { ++same; return; }
+                std::vector<uint8_t> hq((size_t) cpu::kNativeActBytes);
+                std::vector<float> y(H);
+                cpu::native_quant_h(fm.f, h, hq.data());
+                const void* hp = hq.data();
+                float* yp = y.data();
+                cpu::native_down_rows(fm.f, j.blob, &hp, 1, &yp, 0, (int) H);
+                same += std::memcmp(y.data(), j.out[t], H * sizeof(float)) == 0;
+            };
+            pool.run_split_multi_native(fm.f, jobs.data(), n, false, &after);
             ++checked;
+            if (seen != 2 * n || same != seen) {
+                std::printf("MISMATCH gu %d down %d: `after` saw %d rows, %d with their input\n", fm.gu, fm.d, seen, same);
+                ++bad;
+            }
             for (int e = 0; e < n; ++e)
                 for (int t = 0; t < 2; ++t)
                     if (std::memcmp(want[(size_t) e * MAXT + (size_t) t].data(), got[(size_t) e * MAXT + (size_t) t].data(), H * sizeof(float)) != 0) {
@@ -664,6 +682,82 @@ int main(int argc, char** argv) {
             if (std::memcmp(d_got[0].data(), d_ref[0].data(), H * sizeof(float)) != 0 ||
                 std::memcmp(d_got[1].data(), d_ref[1].data(), H * sizeof(float)) != 0) {
                 std::printf("FAIL: type %d native_down_rows mismatch vs ggml\n", pair.second);
+                ++bad;
+            }
+        }
+    }
+
+    // Exercise both sides of the 16-bit batch limit and a partial third batch.
+    {
+        for (int n_tasks : {0, 1, 2, 17, 1000, 65534, 65535, 65536, 70000, 131071}) {
+            std::vector<int> hits((size_t) n_tasks, 0);
+            pool.parallel_for(
+                n_tasks,
+                [](void* p, int i) {
+                    auto* h = (int*) p;
+                    h[i] += 1;
+                },
+                hits.data());
+            for (int i = 0; i < n_tasks; ++i) {
+                if (hits[(size_t) i] != 1) {
+                    std::printf("FAIL: parallel_for(n=%d) idx=%d count=%d\n", n_tasks, i, hits[(size_t) i]);
+                    ++bad;
+                    break;
+                }
+            }
+        }
+        const int prev_active = pool.active_workers();
+        pool.set_active_workers(1);
+        std::vector<int> one_hits(64, 0);
+        pool.parallel_for(
+            64,
+            [](void* p, int i) {
+                auto* h = (int*) p;
+                h[i] = i + 1;
+            },
+            one_hits.data());
+        pool.set_active_workers(prev_active);
+        for (int i = 0; i < 64; ++i) {
+            if (one_hits[(size_t) i] != i + 1) {
+                std::printf("FAIL: parallel_for(active=1) idx=%d got=%d\n", i, one_hits[(size_t) i]);
+                ++bad;
+                break;
+            }
+        }
+        // Parallel native_quant_act matches serial native_quant_act bit-for-bit across non-zero tokens.
+        for (const Format& fm : formats) {
+            constexpr int kToks = 161;
+            static constexpr int kChunk = 16;
+            const cpu::NativeFmt& qf = fm.f;
+            std::vector<float> qx((size_t) kToks * (size_t) H);
+            for (size_t i = 0; i < qx.size(); ++i) qx[i] = (float) ((int) (i % 257) - 128) * 0.01f + 0.005f;
+            std::vector<uint8_t> ref_act((size_t) kToks * cpu::kNativeActBytes, 0);
+            std::vector<uint8_t> par_act((size_t) kToks * cpu::kNativeActBytes, 0);
+            for (int i = 0; i < kToks; ++i) {
+                cpu::native_quant_act(qf, qx.data() + (size_t) i * (size_t) H,
+                                      ref_act.data() + (size_t) i * cpu::kNativeActBytes);
+            }
+            struct QParCtx {
+                const cpu::NativeFmt* f;
+                const float* x;
+                uint8_t* dst;
+                int h;
+                int n;
+            } qctx{&qf, qx.data(), par_act.data(), H, kToks};
+            pool.parallel_for(
+                (kToks + kChunk - 1) / kChunk,
+                [](void* p, int c) {
+                    const auto* q = (const QParCtx*) p;
+                    const int i0 = c * kChunk;
+                    const int i1 = std::min(q->n, i0 + kChunk);
+                    for (int i = i0; i < i1; ++i) {
+                        cpu::native_quant_act(*q->f, q->x + (size_t) i * (size_t) q->h,
+                                              q->dst + (size_t) i * cpu::kNativeActBytes);
+                    }
+                },
+                &qctx);
+            if (std::memcmp(ref_act.data(), par_act.data(), ref_act.size()) != 0) {
+                std::printf("FAIL: parallel_for native_quant_act mismatch vs serial (%d/%d)\n", fm.gu, fm.d);
                 ++bad;
             }
         }
