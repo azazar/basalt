@@ -345,6 +345,8 @@ struct TierExperts::Impl {
                 ids = h_log + (size_t) l * stride;
                 nu = 0;
                 for (int i = 0; i < n; ++i) {
+                    // Only accepted rows train the memory-resident tier. File-backed refills still see every miss.
+                    if (!refill && !row_kept[(size_t) (i / k)]) continue;
                     const int32_t e = ids[i];
                     if (e < 0) continue;
                     bool seen = false;
