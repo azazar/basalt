@@ -203,8 +203,9 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 
 - `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
-  already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
+  and not loaded. With three drafts, greedy lookup can use a longer window when the KV pages are already mapped.
+  On one card it can propose up to 31 tokens with a single slot or up to 15 with multiple slots, subject to
+  the batch planner's limit. The proposal can come from a matching suffix or a repeating sequence in
   the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
   keeps only the matching prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
