@@ -363,6 +363,24 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     return {};
 }
 
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    return copies_cells() && src && src != this && &src->m_ == &m_ && !src->stale_ &&
+           positions > 0 && positions <= src->backed_ && src->cs_ == cs_;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions)) return {model::Status::Error, "mistral5: unavailable checkpoint prefix"};
+    auto& src = static_cast<Session&>(from);
+    if (model::Result r = ensured(positions); !r.ok()) return r;
+    // The caller restores the checkpoint's running state separately. Never alias a live slot's cells.
+    if (cudaStreamSynchronize(src.stream_) != cudaSuccess ||
+        cudaMemcpyAsync(cells_, src.cells_, cells_bytes(positions), cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "mistral5: copying checkpoint cells failed"};
+    return {};
+}
+
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
     if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||

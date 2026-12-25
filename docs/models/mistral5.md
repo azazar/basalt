@@ -106,6 +106,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
   exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
+- **Shared prompts** can reuse a matching checkpoint from another slot on the same GPU. Each slot gets its own
+  copy of the KV cells and restores the checkpoint's running state. The first request still has to read the prefix.
+  For shorter system prompts, `--prompt-cache-root 128` lowers the minimum root length from 2,048 tokens to 128.
+  The prefix must match exactly through the turn boundary. The slots share the total `--max-context` budget.
 - **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints
   (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. After restoring a system prompt of at least 256 tokens, the server
   saves a repeated prefix of at least 256 more tokens when the changed suffix is 1 to 128 tokens long. A later
