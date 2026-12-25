@@ -4,6 +4,7 @@
 #include "models/mistral5/model.hpp"
 
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/kv_ensure.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -61,12 +62,12 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
         (req.gpus.mode == program::GpuMode::One || req.gpus.mode == program::GpuMode::Tensor))
         z.verify_rows = kSoloRows;
     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
-    // Admission and the pool still count the whole context. A single card's automatic copies can use
-    // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
-    if (context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
-        !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
-        z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
+    // Session::ensure returns segments as the shared pool grows. Only the copies
+    // reserve uses this credit. Admission and permanent homes count the full KV.
+    if (req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 && !req.resident_budget &&
+        !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
+        z.lendable = lendable_kv_bytes(context, z.slots, kDefaultContext, cell_bytes(g, kv, mtp), state);
     z.pool = z.cells + (uint64_t) z.slots * state;
     z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
     return z;
@@ -93,6 +94,8 @@ core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, 
 
 uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing, int64_t context,
                      int expert_cache, uint64_t free, uint64_t reserve) {
+    // Multi-slot serving uses the full output head even for a lone request.
+    if (sizing.slots > 1) return 0;
     if (experts.empty() || !basalt::kernels::mx_vhead_supported(g.n_embd, g.n_vocab, 1)) return 0;
     const uint64_t slot = expert_slot(experts), layers = experts.size();
     const uint64_t bytes = basalt::kernels::mx_vproxy_bytes(g.n_embd, g.n_vocab) + basalt::kernels::mx_vhead_scratch_bytes();
@@ -522,6 +525,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
     // then every slot's state is left free at the start.
     const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req);
+    if (sz.lendable)
+        basalt::log::info("basalt mistral5", "up to %llu MiB of unused KV space for evictable expert copies",
+                          (unsigned long long) (sz.lendable >> 20));
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;

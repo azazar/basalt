@@ -5,6 +5,16 @@
 
 namespace basalt::models::mistral5 {
 
+// The admission budget includes all cells and one slot's state. Keep room for the
+// other states and a short conversation per slot before lending space to copies.
+constexpr uint64_t lendable_kv_bytes(int64_t context, int slots, int64_t warm, uint64_t cell, uint64_t state) {
+    const int64_t tail = context - warm * slots;
+    if (tail <= 0) return 0;
+    const uint64_t bytes = static_cast<uint64_t>(tail) * cell;
+    const uint64_t extra = static_cast<uint64_t>(slots - 1) * state;
+    return bytes > extra ? bytes - extra : 0;
+}
+
 /// Combine two populated pools' kv_pool_fits_after results. A pool already fitting (-1) needs no release.
 constexpr int kv_pair_fits_after(int a, int b) {
     if (a == 0 || b == 0) return 0;

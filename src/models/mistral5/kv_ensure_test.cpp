@@ -14,6 +14,14 @@ int g_fail = 0;
 }  // namespace
 
 int main() {
+    constexpr uint64_t cell = 6544, state = 201ull << 20;
+    constexpr int64_t warm = 32768, context = 1048576;
+    CHECK(lendable_kv_bytes(context, 1, warm, cell, state) == (context - warm) * cell);
+    CHECK(lendable_kv_bytes(warm * 4, 4, warm, cell, state) == 0);
+    CHECK(lendable_kv_bytes(warm * 4 + 1, 4, warm, cell, state) == 0);
+    CHECK(lendable_kv_bytes(context, 64, warm, cell, state) == 0);
+    const auto loan = lendable_kv_bytes(context, 4, warm, cell, state);
+    CHECK(context * cell + state - loan == 4 * (warm * cell + state));
     // A release can resolve a shortage on only one rank. Either rank staying short rules out the pair.
     CHECK(kv_pair_fits_after(-1, -1) == -1);
     CHECK(kv_pair_fits_after(1, -1) == 1);
